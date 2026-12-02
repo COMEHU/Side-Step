@@ -239,6 +239,17 @@ def verify_saved_adapter(output_dir: str) -> None:
     safetensors_path = os.path.join(output_dir, "adapter_model.safetensors")
     config_path = os.path.join(output_dir, "adapter_config.json")
 
+    # LoKR or Full uses a different file name
+    if not os.path.exists(safetensors_path):
+        full_path = os.path.join(output_dir, "model.safetensors")
+        if os.path.exists(full_path):
+            logger.info("[OK] Full decoder weights saved: %s", full_path)
+            return
+        lokr_path = os.path.join(output_dir, "lokr_weights.safetensors")
+        if os.path.exists(lokr_path):
+            logger.info("[OK] LoKR weights saved: %s", lokr_path)
+            return
+
     # LoKR uses a different file name
     if not os.path.exists(safetensors_path):
         lokr_path = os.path.join(output_dir, "lokr_weights.safetensors")
@@ -304,6 +315,32 @@ def resume_checkpoint(
             ckpt_dir.name, ckpt_dir.parent,
         )
         ckpt_dir = ckpt_dir.parent
+
+    full_weights_path = ckpt_dir / "model.safetensors"
+    if trainer.adapter_type == "full" and full_weights_path.exists():
+        from safetensors.torch import load_file
+        state_dict = load_file(str(full_weights_path))
+        # Quitar prefijo 'decoder.' si existe para cargar en module.model.decoder
+        clean_sd = {
+            (k[len("decoder."):] if k.startswith("decoder.") else k): v
+            for k, v in state_dict.items()
+        }
+        decoder = module.model.decoder
+        if hasattr(decoder, "_forward_module"):
+            decoder = decoder._forward_module
+        decoder.load_state_dict(clean_sd, strict=False)
+        if state_path.exists():
+            state = torch.load(str(state_path), map_location=module.device, weights_only=False)
+            epoch = state.get("epoch", 0)
+            step = state.get("global_step", 0)
+            if "optimizer_state_dict" in state:
+                optimizer.load_state_dict(state["optimizer_state_dict"])
+            if "scheduler_state_dict" in state:
+                scheduler.load_state_dict(state["scheduler_state_dict"])
+            yield TrainingUpdate(0, 0.0, f"[OK] Resumed Full Fine-Tune from epoch {epoch}, step {step}", kind="info")
+            return (epoch, step)
+        yield TrainingUpdate(0, 0.0, "[OK] Full decoder weights loaded", kind="info")
+        return None
 
     # -- Detect format: LoKR uses lokr_weights.safetensors ---------------
     lokr_weights_path = ckpt_dir / "lokr_weights.safetensors"
