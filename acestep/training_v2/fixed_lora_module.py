@@ -157,6 +157,8 @@ class FixedLoRAModule(nn.Module):
         # -- Adapter injection -----------------------------------------------
         if self.adapter_type == "lokr":
             self._inject_lokr(model, adapter_config)  # type: ignore[arg-type]
+        elif self.adapter_type == "full":
+            self._setup_full_finetune(model)
         else:
             self._inject_lora(model, adapter_config)  # type: ignore[arg-type]
 
@@ -248,6 +250,30 @@ class FixedLoRAModule(nn.Module):
         )
 
     def _inject_lokr(self, model: nn.Module, cfg: LoKRConfigV2) -> None:
+
+    def _setup_full_finetune(self, model: nn.Module) -> None:
+        """Unfreeze the DiT decoder directly for DreamBooth-style full fine-tuning."""
+        self.model = model
+        # 1. Congelar todo el modelo base primero (encoders, VAE, embeddings)
+        for param in self.model.parameters():
+            param.requires_grad = False
+
+        # 2. Descongelar exclusivamente el decoder DiT
+        trainable_count = 0
+        for param in self.model.decoder.parameters():
+            param.requires_grad = True
+            trainable_count += param.numel()
+
+        self.model = self.model.to(self.device)
+        self.adapter_info = {
+            "adapter_type": "full",
+            "trainable_params": trainable_count,
+        }
+        logger.info(
+            "[OK] Full Fine-Tune enabled: %s trainable decoder params (moved to %s)",
+            f"{trainable_count:,}",
+            self.device,
+        )
         """Inject LoKR adapters via LyCORIS.
 
         After injection, explicitly moves the model to the target device
