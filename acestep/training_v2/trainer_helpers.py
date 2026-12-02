@@ -159,16 +159,43 @@ def save_adapter_flat(trainer: Any, output_dir: str) -> None:
         save_lokr_weights(module.lycoris_net, output_dir, metadata=lokr_meta)
 
     elif trainer.adapter_type == "full":
-        from safetensors.torch import save_file as _save_safetensors
+        import shutil
+        from safetensors.torch import load_file as _load_safetensors, save_file as _save_safetensors
+
         decoder = _unwrap_decoder(module.model.decoder)
-        # Guardar con prefijo 'decoder.' para compatibilidad directa con ACE-Step
-        state_dict = {
+        trained_sd = {
             f"decoder.{k}": v.detach().cpu().contiguous()
             for k, v in decoder.state_dict().items()
         }
-        out_path = os.path.join(output_dir, "model.safetensors")
-        _save_safetensors(state_dict, out_path)
-        logger.info("[OK] Full decoder weights saved to %s", out_path)
+
+        # Localizar el modelo base para mezclar los tensores congelados (encoders/embeddings)
+        ckpt_root = getattr(trainer, "checkpoint_dir", None) or getattr(
+            getattr(trainer, "config", None), "checkpoint_dir", "/content/checkpoints"
+        )
+        variant = getattr(trainer, "model_variant", None) or getattr(
+            getattr(trainer, "config", None), "model_variant", "turbo"
+        )
+        variant_folder = f"acestep-v15-{variant}" if not str(variant).startswith("acestep-") else str(variant)
+        base_dir = os.path.join(str(ckpt_root), variant_folder)
+        base_weights_path = os.path.join(base_dir, "model.safetensors")
+
+        if os.path.exists(base_weights_path):
+            full_sd = _load_safetensors(base_weights_path, device="cpu")
+            full_sd.update(trained_sd)
+            # Copiar archivos de configuracion (JSON, etc.) para carpeta autocontenida
+            for fname in os.listdir(base_dir):
+                src_file = os.path.join(base_dir, fname)
+                dst_file = os.path.join(output_dir, fname)
+                if not fname.endswith(".safetensors") and os.path.isfile(src_file) and not os.path.exists(dst_file):
+                    shutil.copy2(src_file, dst_file)
+            out_path = os.path.join(output_dir, "model.safetensors")
+            _save_safetensors(full_sd, out_path)
+            del full_sd
+            logger.info("[OK] Full standalone model saved to %s (%d decoder tensors updated)", out_path, len(trained_sd))
+        else:
+            logger.warning("[WARN] Base model not found at %s; saving decoder-only weights.", base_weights_path)
+            out_path = os.path.join(output_dir, "model.safetensors")
+            _save_safetensors(trained_sd, out_path)
         
     else:
         decoder = _unwrap_decoder(module.model)
