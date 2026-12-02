@@ -293,7 +293,13 @@ def _add_common_training_args(parser: argparse.ArgumentParser) -> None:
 
     # -- Adapter selection ---------------------------------------------------
     g_adapter = parser.add_argument_group("Adapter")
-    g_adapter.add_argument("--adapter-type", type=str, default="lora", choices=["lora", "lokr"], help="Adapter type: lora (PEFT) or lokr (LyCORIS) (default: lora)")
+    g_adapter.add_argument(
+        "--adapter-type", 
+        type=str, 
+        default="lora", 
+        choices=["lora", "lokr", "full"], 
+        help="Adapter type: lora (PEFT), lokr (LyCORIS), or full (DreamBooth-style decoder finetune) (default: lora)"
+    )
 
     # -- LoRA hyperparams ---------------------------------------------------
     g_lora = parser.add_argument_group("LoRA (used when --adapter-type=lora)")
