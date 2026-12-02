@@ -157,6 +157,19 @@ def save_adapter_flat(trainer: Any, output_dir: str) -> None:
             )
         lokr_meta = {"lokr_config": module.adapter_config.to_dict()}
         save_lokr_weights(module.lycoris_net, output_dir, metadata=lokr_meta)
+
+    elif trainer.adapter_type == "full":
+        from safetensors.torch import save_file as _save_safetensors
+        decoder = _unwrap_decoder(module.model.decoder)
+        # Guardar con prefijo 'decoder.' para compatibilidad directa con ACE-Step
+        state_dict = {
+            f"decoder.{k}": v.detach().cpu().contiguous()
+            for k, v in decoder.state_dict().items()
+        }
+        out_path = os.path.join(output_dir, "model.safetensors")
+        _save_safetensors(state_dict, out_path)
+        logger.info("[OK] Full decoder weights saved to %s", out_path)
+        
     else:
         decoder = _unwrap_decoder(module.model)
         if hasattr(decoder, "save_pretrained"):
