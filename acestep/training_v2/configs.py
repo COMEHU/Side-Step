@@ -167,7 +167,7 @@ class TrainingConfigV2(TrainingConfig):
     """Gamma clamp for min-SNR weighting. Only used when loss_weighting='min_snr'."""
 
     # --- Adapter selection ----------------------------------------------------
-    adapter_type: str = "lora"
+    adapter_type: str = ("lora", "lokr", "full")
     """Adapter type: 'lora' (PEFT) or 'lokr' (LyCORIS)."""
 
     # --- Model variant detection ---------------------------------------------
