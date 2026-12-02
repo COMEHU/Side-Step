@@ -47,12 +47,7 @@ AdapterConfig = Union[LoRAConfigV2, LoKRConfigV2]
 
 
 class _LastLossAccessor:
-    """Lightweight wrapper that provides ``[-1]`` and bool access.
-
-    Avoids storing an unbounded list of floats while keeping backward
-    compatibility with code that reads ``module.training_losses[-1]``
-    or checks ``if module.training_losses:``.
-    """
+    """Lightweight wrapper that provides ``[-1]`` and bool access."""
 
     def __init__(self, module: "FixedLoRAModule") -> None:
         self._module = module
@@ -109,28 +104,7 @@ def _select_fabric_precision(device_type: str) -> str:
 # ===========================================================================
 
 class FixedLoRAModule(nn.Module):
-    """Variant-aware adapter training module.
-
-    Supports both LoRA (PEFT) and LoKR (LyCORIS) adapters.  The training
-    step is identical for both -- only the injection and weight format differ.
-
-    The timestep sampling strategy is auto-selected from ``is_turbo``:
-
-    **Turbo** (``is_turbo=True``):
-        1. Load pre-computed tensors.
-        2. Sample noise ``x1`` and a discrete timestep ``t`` from the
-           turbo 8-step schedule (uniform over steps).
-        3. Interpolate ``x_t = t * x1 + (1 - t) * x0``.
-        4. Forward through decoder, compute flow matching loss.
-
-    **Base / SFT** (``is_turbo=False``):
-        1. Load pre-computed tensors.
-        2. Apply **CFG dropout** on ``encoder_hidden_states``.
-        3. Sample noise ``x1`` and continuous timestep ``t`` via
-           ``sample_timesteps()`` (logit-normal).
-        4. Interpolate ``x_t = t * x1 + (1 - t) * x0``.
-        5. Forward through decoder, compute flow matching loss.
-    """
+    """Variant-aware adapter training module."""
 
     def __init__(
         self,
@@ -169,8 +143,6 @@ class FixedLoRAModule(nn.Module):
         self.config = model.config
 
         # -- Null condition embedding for CFG dropout ------------------------
-        # ``model.null_condition_emb`` is a Parameter on the top-level model
-        # (not the decoder).
         if hasattr(model, "null_condition_emb"):
             self._null_cond_emb = model.null_condition_emb
         else:
@@ -182,7 +154,6 @@ class FixedLoRAModule(nn.Module):
         # -- Variant-aware training strategy -----------------------------------
         self._is_turbo: bool = getattr(training_config, "is_turbo", False)
 
-        # Timestep sampling params (used by base/sft continuous sampling)
         self._timestep_mu = training_config.timestep_mu
         self._timestep_sigma = training_config.timestep_sigma
         self._data_proportion = training_config.data_proportion
@@ -210,22 +181,9 @@ class FixedLoRAModule(nn.Module):
                 self._loss_weighting,
             )
 
-        # Rolling buffer of sampled timesteps (CPU tensors) for TensorBoard
-        # histogram logging.  Capped so memory stays bounded even over
-        # very long runs.
         self._timestep_buffer: deque[torch.Tensor] = deque(maxlen=100)
-
-        # When gradient checkpointing is enabled via wrapper layers that don't
-        # expose enable_input_require_grads(), force at least one forward input
-        # to require grad so checkpointed segments keep a valid autograd graph.
         self.force_input_grads_for_checkpointing: bool = False
-
-        # Book-keeping -- store only the most recent loss to avoid
-        # unbounded memory growth over long training runs.
         self.last_training_loss: float = 0.0
-
-        # Backward-compat: property provides list-like [-1] access
-        # for callers that read ``training_losses[-1]``.
         self.training_losses = _LastLossAccessor(self)
 
     # -----------------------------------------------------------------------
@@ -233,11 +191,6 @@ class FixedLoRAModule(nn.Module):
     # -----------------------------------------------------------------------
 
     def _inject_lora(self, model: nn.Module, cfg: LoRAConfigV2) -> None:
-        """Inject LoRA adapters via PEFT.
-
-        Raises:
-            RuntimeError: If PEFT is not installed.
-        """
         if not check_peft_available():
             raise RuntimeError(
                 "PEFT is required for LoRA training but is not installed.\n"
@@ -250,15 +203,27 @@ class FixedLoRAModule(nn.Module):
         )
 
     def _inject_lokr(self, model: nn.Module, cfg: LoKRConfigV2) -> None:
+        if not check_lycoris_available():
+            raise RuntimeError(
+                "LyCORIS is required for LoKR training but is not installed.\n"
+                "Install it with:  uv pip install lycoris-lora"
+            )
+        self.model, self.lycoris_net, self.adapter_info = inject_lokr_into_dit(
+            model, cfg,
+        )
+        self.model = self.model.to(self.device)
+        logger.info(
+            "[OK] LoKR injected: %s trainable params (moved to %s)",
+            f"{self.adapter_info['trainable_params']:,}",
+            self.device,
+        )
 
     def _setup_full_finetune(self, model: nn.Module) -> None:
         """Unfreeze the DiT decoder directly for DreamBooth-style full fine-tuning."""
         self.model = model
-        # 1. Congelar todo el modelo base primero (encoders, VAE, embeddings)
         for param in self.model.parameters():
             param.requires_grad = False
 
-        # 2. Descongelar exclusivamente el decoder DiT
         trainable_count = 0
         for param in self.model.decoder.parameters():
             param.requires_grad = True
@@ -274,46 +239,12 @@ class FixedLoRAModule(nn.Module):
             f"{trainable_count:,}",
             self.device,
         )
-        """Inject LoKR adapters via LyCORIS.
-
-        After injection, explicitly moves the model to the target device
-        so that newly created LoKR parameters (which LyCORIS creates on
-        CPU) end up on GPU before Fabric wraps the model.
-
-        Raises:
-            RuntimeError: If LyCORIS is not installed.
-        """
-        if not check_lycoris_available():
-            raise RuntimeError(
-                "LyCORIS is required for LoKR training but is not installed.\n"
-                "Install it with:  uv pip install lycoris-lora"
-            )
-        self.model, self.lycoris_net, self.adapter_info = inject_lokr_into_dit(
-            model, cfg,
-        )
-        # LyCORIS creates adapter parameters on CPU.  Move the entire
-        # model to the target device so all parameters (including the
-        # new LoKR ones) are co-located before Fabric setup.
-        self.model = self.model.to(self.device)
-        logger.info(
-            "[OK] LoKR injected: %s trainable params (moved to %s)",
-            f"{self.adapter_info['trainable_params']:,}",
-            self.device,
-        )
 
     # -----------------------------------------------------------------------
     # Timestep buffer helpers
     # -----------------------------------------------------------------------
 
     def drain_timestep_buffer(self) -> Optional[torch.Tensor]:
-        """Return accumulated timesteps and clear the buffer.
-
-        Concatenates all stored per-batch timestep tensors into a single
-        1-D tensor suitable for ``SummaryWriter.add_histogram()``.
-
-        Returns:
-            Concatenated CPU tensor, or ``None`` if the buffer is empty.
-        """
         if not self._timestep_buffer:
             return None
         result = torch.cat(list(self._timestep_buffer))
@@ -325,20 +256,6 @@ class FixedLoRAModule(nn.Module):
     # -----------------------------------------------------------------------
 
     def training_step(self, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
-        """Single training step with variant-aware timestep sampling.
-
-        Turbo models use discrete 8-step sampling (no CFG dropout).
-        Base/SFT models use continuous logit-normal sampling + CFG dropout.
-
-        Args:
-            batch: Dict with keys ``target_latents``, ``attention_mask``,
-                ``encoder_hidden_states``, ``encoder_attention_mask``,
-                ``context_latents``.
-
-        Returns:
-            Scalar loss tensor (``float32`` for stable backward).
-        """
-        # Mixed-precision context
         if self.device_type in ("cuda", "xpu", "mps"):
             autocast_ctx = torch.autocast(device_type=self.device_type, dtype=self.dtype)
         else:
@@ -356,9 +273,6 @@ class FixedLoRAModule(nn.Module):
             bsz = target_latents.shape[0]
 
             if self._is_turbo:
-                # ---- Turbo: discrete 8-step sampling -----------------------
-                # CFG dropout is normally disabled for turbo, but if the user
-                # explicitly set --cfg-ratio > 0 we honour that choice.
                 if self._null_cond_emb is not None and self._cfg_ratio > 0.0:
                     encoder_hidden_states = apply_cfg_dropout(
                         encoder_hidden_states,
@@ -371,7 +285,6 @@ class FixedLoRAModule(nn.Module):
                     dtype=self.dtype,
                 )
             else:
-                # ---- Base/SFT: CFG dropout + continuous sampling -----------
                 if self._null_cond_emb is not None and self._cfg_ratio > 0.0:
                     encoder_hidden_states = apply_cfg_dropout(
                         encoder_hidden_states,
@@ -388,31 +301,26 @@ class FixedLoRAModule(nn.Module):
                     use_meanflow=False,
                 )
 
-            # Accumulate for TensorBoard histogram logging
             self._timestep_buffer.append(t.detach().cpu())
 
-            # ---- Flow matching noise ----------------------------------------
-            x1 = torch.randn_like(target_latents)  # noise
-            x0 = target_latents  # data
+            x1 = torch.randn_like(target_latents)
+            x0 = target_latents
             t_ = t.unsqueeze(-1).unsqueeze(-1)
 
-            # ---- Interpolate x_t -------------------------------------------
             xt = t_ * x1 + (1.0 - t_) * x0
             if self.force_input_grads_for_checkpointing:
                 xt = xt.requires_grad_(True)
 
-            # ---- Decoder forward -------------------------------------------
             decoder_outputs = self.model.decoder(
                 hidden_states=xt,
                 timestep=t,
-                timestep_r=t,  # r = t
+                timestep_r=t,
                 attention_mask=attention_mask,
                 encoder_hidden_states=encoder_hidden_states,
                 encoder_attention_mask=encoder_attention_mask,
                 context_latents=context_latents,
             )
 
-            # ---- Flow matching loss ----------------------------------------
             flow = x1 - x0
 
             if self._loss_weighting == "min_snr":
@@ -426,7 +334,6 @@ class FixedLoRAModule(nn.Module):
             else:
                 diffusion_loss = F.mse_loss(decoder_outputs[0], flow)
 
-        # fp32 for stable backward
         diffusion_loss = diffusion_loss.float()
         self.training_losses.append(diffusion_loss.item())
         return diffusion_loss
